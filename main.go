@@ -10,6 +10,9 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
+// STATUS_WIDTH 状态列的视觉宽度
+const STATUS_WIDTH = 10
+
 func main() {
 	if err := run(os.Args); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
@@ -71,7 +74,8 @@ func usage() error {
 	fmt.Println("  cwd          working directory")
 	fmt.Println("  env          environment variables (map)")
 	fmt.Println("  autoStart    start on autostart command (bool)")
-	fmt.Println("  disabled     exclude from all/wildcard operations (bool)")
+	fmt.Println("  disabled     exclude from all/wildcard operations (bool); restart")
+	fmt.Println("               only restarts it when it is running")
 	fmt.Println("  ssh          run on remote host via SSH (host or 'local')")
 	fmt.Println("  jump         jump hosts for SSH (hk or [hk, hk2]; [] disables)")
 	fmt.Println("  description  task description (alias: desc)")
@@ -172,11 +176,10 @@ func matchTaskName(name, pattern string) bool {
 
 func listTasks(cfg *Config) error {
 	minNameWidth := calcNameWidth(cfg)
-	statusWidth := 10
 
 	disabledWidth := runewidth.StringWidth("启用")
 	headerName := padVisual("名称", minNameWidth)
-	headerStatus := padVisual("状态", statusWidth)
+	headerStatus := padVisual("状态", STATUS_WIDTH)
 	headerDisabled := padVisual("启用", disabledWidth)
 	fmt.Printf("\x1b[1m%s %s %s 描述\x1b[0m\n", headerName, headerStatus, headerDisabled)
 
@@ -193,13 +196,13 @@ func listTasks(cfg *Config) error {
 
 	for _, task := range cfg.Tasks {
 		name := task.Name
-		statusStr := colorPaddedStatus("STOPPED", "\x1b[31m", statusWidth)
+		statusStr := colorPaddedStatus("STOPPED", "\x1b[31m", STATUS_WIDTH)
 		switch {
 		// 查不到状态（ssh 不通等）不能当成已停止
 		case destErrs[taskDest[name]] != nil:
-			statusStr = colorPaddedStatus("UNKNOWN", "\x1b[33m", statusWidth)
+			statusStr = colorPaddedStatus("UNKNOWN", "\x1b[33m", STATUS_WIDTH)
 		case statuses[name] != nil && statuses[name].Running:
-			statusStr = colorPaddedStatus("RUNNING", "\x1b[32m", statusWidth)
+			statusStr = colorPaddedStatus("RUNNING", "\x1b[32m", STATUS_WIDTH)
 		}
 
 		desc := task.Description
@@ -396,9 +399,8 @@ func handleLogs(cfg *Config, args []string) error {
 
 func startTasks(cfg *Config, tasks []Task) error {
 	minNameWidth := calcNameWidth(cfg)
-	statusWidth := 10
 	headerName := padVisual("名称", minNameWidth)
-	headerStatus := padVisual("状态", statusWidth)
+	headerStatus := padVisual("状态", STATUS_WIDTH)
 	fmt.Printf("\x1b[1m%s %s %s\x1b[0m\n", headerName, headerStatus, "描述")
 
 	var wg sync.WaitGroup
@@ -438,32 +440,31 @@ func startOneTaskMsg(cfg *Config, name string, minNameWidth int) string {
 		displayName = padVisual(name, minNameWidth)
 	}
 
-	statusWidth := 10
 	if runner.HasWindow(name) {
 		status, err := runner.GetTaskStatus(name)
 		if err == nil && status.Running {
-			return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("RUNNING", "\x1b[32m", statusWidth), "正在运行")
+			return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("RUNNING", "\x1b[32m", STATUS_WIDTH), "正在运行")
 		}
 		if err := runner.RestartTask(task); err != nil {
 			if strings.Contains(err.Error(), "already exists") {
 				if err := runner.StopTask(name); err != nil {
 					WriteLog("Task %s failed to stop: %v", name, err)
-					return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("FAILED", "\x1b[31m", statusWidth), "停止失败")
+					return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("FAILED", "\x1b[31m", STATUS_WIDTH), "停止失败")
 				}
 				if err := runner.StartTask(task); err != nil {
 					WriteLog("Task %s failed to start after stop: %v", name, err)
-					return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("FAILED", "\x1b[31m", statusWidth), "启动失败")
+					return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("FAILED", "\x1b[31m", STATUS_WIDTH), "启动失败")
 				}
 			}
 		}
-		return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("RESTARTED", "\x1b[33m", statusWidth), "已重启")
+		return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("RESTARTED", "\x1b[33m", STATUS_WIDTH), "已重启")
 	}
 
 	if err := runner.StartTask(task); err != nil {
 		WriteLog("Task %s failed to start: %v", name, err)
-		return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("FAILED", "\x1b[31m", statusWidth), "启动失败")
+		return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("FAILED", "\x1b[31m", STATUS_WIDTH), "启动失败")
 	}
-	return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("STARTED", "\x1b[32m", statusWidth), "已启动")
+	return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("STARTED", "\x1b[32m", STATUS_WIDTH), "已启动")
 }
 
 func stopTasks(cfg *Config, tasks []Task) error {
@@ -502,9 +503,8 @@ func stopOneTask(cfg *Config, name string) error {
 
 func restartTasks(cfg *Config, tasks []Task) error {
 	minNameWidth := calcNameWidth(cfg)
-	statusWidth := 10
 	headerName := padVisual("名称", minNameWidth)
-	headerStatus := padVisual("状态", statusWidth)
+	headerStatus := padVisual("状态", STATUS_WIDTH)
 	fmt.Printf("\x1b[1m%s %s %s\x1b[0m\n", headerName, headerStatus, "描述")
 
 	var wg sync.WaitGroup
@@ -514,28 +514,46 @@ func restartTasks(cfg *Config, tasks []Task) error {
 		wg.Add(1)
 		go func(idx int, t Task) {
 			defer wg.Done()
-			desc := t.Description
-			if desc == "" {
-				desc = "-"
-			}
-			r := NewRunnerForTask(cfg, t)
-			if err := r.RestartTask(t); err != nil {
-				WriteLog("Restart failed for %s: %v", t.Name, err)
-				results[idx] = fmt.Sprintf("%s %s %s\n", padVisual(t.Name, minNameWidth), colorPaddedStatus("FAILED", "\x1b[31m", statusWidth), desc)
-			} else {
-				results[idx] = fmt.Sprintf("%s %s %s\n", padVisual(t.Name, minNameWidth), colorPaddedStatus("OK", "\x1b[32m", statusWidth), desc)
-			}
+			results[idx] = restartOneTask(cfg, t, minNameWidth)
 		}(i, task)
 	}
 	wg.Wait()
 
 	for _, res := range results {
-		if res != "" {
-			fmt.Print(res)
-		}
+		fmt.Print(res)
 	}
 	fmt.Println()
 	return nil
+}
+
+// restartOneTask 重启单个任务；disabled 任务仅在正在运行时重启，未运行则忽略（不把它拉起来）
+func restartOneTask(cfg *Config, task Task, nameWidth int) string {
+	desc := task.Description
+	if desc == "" {
+		desc = "-"
+	}
+	row := func(status, color string) string {
+		return fmt.Sprintf("%s %s %s\n", padVisual(task.Name, nameWidth), colorPaddedStatus(status, color, STATUS_WIDTH), desc)
+	}
+
+	runner := NewRunnerForTask(cfg, task)
+	if task.Disabled {
+		status, err := runner.GetTaskStatus(task.Name)
+		switch {
+		case err != nil:
+			// 状态查不到时不擅自拉起禁用任务
+			WriteLog("Restart skipped for disabled task %s: %v", task.Name, err)
+			return row("UNKNOWN", "\x1b[33m")
+		case !status.Running:
+			return row("SKIP", "\x1b[90m")
+		}
+	}
+
+	if err := runner.RestartTask(task); err != nil {
+		WriteLog("Restart failed for %s: %v", task.Name, err)
+		return row("FAILED", "\x1b[31m")
+	}
+	return row("OK", "\x1b[32m")
 }
 
 func restartAllTasks(cfg *Config) error {

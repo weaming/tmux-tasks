@@ -348,6 +348,21 @@ func isProcessAlive(pid int) bool {
 	return stat != "" && !strings.HasPrefix(stat, "Z")
 }
 
+// waitTaskRunning 等到任务被判为运行中（命令进程已接管 pane）
+func waitTaskRunning(t *testing.T, runner *Runner, name string) *TaskStatus {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		status, err := runner.GetTaskStatus(name)
+		if err == nil && status.Running {
+			return status
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("任务 %s 未进入运行状态", name)
+	return nil
+}
+
 // 停任务时 kill-window 只发 SIGHUP，忽略 SIGHUP 的程序必须被补刀，否则会漏成孤儿占端口
 func TestStopTaskKillsChildIgnoringHup(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
@@ -362,20 +377,7 @@ func TestStopTaskKillsChildIgnoringHup(t *testing.T) {
 		t.Fatalf("启动任务: %v", err)
 	}
 
-	var sleepPid int
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		output, err := exec.Command("tmux", "list-panes", "-t", SessionName+":stubborn", "-F", "#{pane_pid}").Output()
-		if err == nil {
-			if panePid, err := strconv.Atoi(strings.TrimSpace(string(output))); err == nil {
-				if pid := findChildPid(panePid, "sleep"); pid > 0 {
-					sleepPid = pid
-					break
-				}
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	sleepPid := findChildPid(waitTaskRunning(t, runner, "stubborn").PID, "sleep")
 	if sleepPid == 0 {
 		t.Fatal("任务进程未启动")
 	}
@@ -387,5 +389,56 @@ func TestStopTaskKillsChildIgnoringHup(t *testing.T) {
 	if isProcessAlive(sleepPid) {
 		_ = exec.Command("kill", "-9", strconv.Itoa(sleepPid)).Run()
 		t.Errorf("停止任务后进程 %d 仍存活", sleepPid)
+	}
+}
+
+// 禁用任务不应被 restart 顺手拉起：未运行则忽略，运行中则正常重启
+func TestRestartDisabledTaskOnlyWhenRunning(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux 未安装")
+	}
+	setupTestTmuxSession(t)
+
+	cfg := writeConfig(t, `
+tasks:
+  idle:
+    command: sleep 60
+    disabled: true
+  active:
+    command: sleep 60
+    disabled: true
+`)
+
+	if err := handleRestart(cfg, []string{"idle"}); err != nil {
+		t.Fatalf("重启未运行的禁用任务: %v", err)
+	}
+	if windows, err := (&Runner{}).ListWindows(); err != nil {
+		t.Fatalf("查询窗口: %v", err)
+	} else if len(windows) != 0 {
+		t.Fatalf("未运行的禁用任务被拉起: %v", windows)
+	}
+
+	task, ok := cfg.GetTask("active")
+	if !ok {
+		t.Fatal("任务 active 不存在")
+	}
+	runner := NewRunnerForTask(cfg, task)
+	if err := runner.StartTask(task); err != nil {
+		t.Fatalf("启动任务: %v", err)
+	}
+	oldPid := findChildPid(waitTaskRunning(t, runner, "active").PID, "sleep")
+	if oldPid == 0 {
+		t.Fatal("任务进程未启动")
+	}
+
+	if err := handleRestart(cfg, []string{"active"}); err != nil {
+		t.Fatalf("重启运行中的禁用任务: %v", err)
+	}
+	newPid := findChildPid(waitTaskRunning(t, runner, "active").PID, "sleep")
+	if newPid == 0 {
+		t.Fatal("重启后任务进程未启动")
+	}
+	if newPid == oldPid {
+		t.Errorf("运行中的禁用任务未被重启，进程仍是 %d", oldPid)
 	}
 }
