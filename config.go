@@ -30,6 +30,46 @@ func (j *JumpHosts) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+// TaskNames 任务名列表，支持 dependsOn: db 或 dependsOn: [db, cache]
+type TaskNames []string
+
+func (t *TaskNames) UnmarshalYAML(node *yaml.Node) error {
+	if node.Tag == "!!null" {
+		*t = nil
+		return nil
+	}
+
+	var names TaskNames
+	seen := make(map[string]bool)
+	appendName := func(raw string) {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+
+	switch node.Kind {
+	case yaml.ScalarNode:
+		appendName(node.Value)
+	case yaml.SequenceNode:
+		for _, item := range node.Content {
+			if item.Kind != yaml.ScalarNode {
+				return fmt.Errorf("dependsOn 列表元素必须是字符串")
+			}
+			if item.Tag == "!!null" {
+				continue
+			}
+			appendName(item.Value)
+		}
+	default:
+		return fmt.Errorf("dependsOn 必须是字符串或字符串列表")
+	}
+	*t = names
+	return nil
+}
+
 type Task struct {
 	Name        string            `yaml:"name"`
 	Command     string            `yaml:"command"`
@@ -40,6 +80,7 @@ type Task struct {
 	SSH         *string           `yaml:"ssh"`
 	Jump        JumpHosts         `yaml:"jump"`
 	Disabled    bool              `yaml:"disabled"`
+	DependsOn   TaskNames         `yaml:"dependsOn"`
 }
 
 // UnmarshalYAML 接受 desc 作为 description 的简写
@@ -132,6 +173,10 @@ func LoadConfig(path string) (*Config, error) {
 
 	if cfg.Machine == nil {
 		cfg.Machine = &Machine{}
+	}
+
+	if err := cfg.validateDependencies(); err != nil {
+		return nil, err
 	}
 
 	return cfg, nil

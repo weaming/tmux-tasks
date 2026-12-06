@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -166,6 +167,501 @@ tasks:
 		if task.Description != test.want {
 			t.Errorf("task %s description = %q, want %q", test.task, task.Description, test.want)
 		}
+	}
+}
+
+// 缩短存活确认窗口，避免失败用例白等
+func shortenConfirmTimeout(t *testing.T) {
+	t.Helper()
+	previousTimeout, previousInterval := startConfirmTimeout, startConfirmInterval
+	startConfirmTimeout, startConfirmInterval = 400*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() {
+		startConfirmTimeout, startConfirmInterval = previousTimeout, previousInterval
+	})
+}
+
+// 依赖启动后进程立刻退出（如端口/bind 失败）要判失败，并跳过依赖它的任务
+func TestDependencyFailureSkipsDependents(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux 未安装")
+	}
+	setupTestTmuxSession(t)
+	shortenConfirmTimeout(t)
+
+	cfg := writeConfig(t, `
+tasks:
+  db:
+    command: sh -c 'exit 3'
+    desc: 立刻退出的依赖
+  app:
+    command: sleep 60
+    dependsOn: db
+`)
+
+	err := handleStart(cfg, nil)
+	if err == nil {
+		t.Fatal("依赖没启动成功时命令应失败")
+	}
+	if !strings.Contains(err.Error(), "db") {
+		t.Errorf("错误信息 %q 未指出失败的任务 db", err.Error())
+	}
+
+	windows, err := (&Runner{}).ListWindows()
+	if err != nil {
+		t.Fatalf("查询窗口: %v", err)
+	}
+	if !slices.Equal(windows, []string{"db"}) {
+		t.Errorf("窗口 = %v，期望依赖失败后不再启动 app", windows)
+	}
+}
+
+// 没人依赖的任务不做存活确认：一次性命令（跑完就退）不应被判失败
+func TestIndependentTaskSkipsAliveConfirm(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux 未安装")
+	}
+	setupTestTmuxSession(t)
+	shortenConfirmTimeout(t)
+
+	cfg := writeConfig(t, `
+tasks:
+  oneshot:
+    command: sh -c 'exit 0'
+    desc: 一次性任务
+`)
+
+	if err := handleStart(cfg, []string{"oneshot"}); err != nil {
+		t.Fatalf("一次性任务不应被判失败: %v", err)
+	}
+}
+
+// restart 时依赖没起来，依赖者同样跳过
+func TestRestartSkipsDependentsWhenDependencyFails(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux 未安装")
+	}
+	setupTestTmuxSession(t)
+	shortenConfirmTimeout(t)
+
+	cfg := writeConfig(t, `
+tasks:
+  db:
+    command: sh -c 'exit 3'
+  app:
+    command: sleep 60
+    dependsOn: db
+`)
+
+	if err := handleRestart(cfg, []string{"app"}); err == nil {
+		t.Fatal("依赖没启动成功时 restart 应失败")
+	}
+
+	windows, err := (&Runner{}).ListWindows()
+	if err != nil {
+		t.Fatalf("查询窗口: %v", err)
+	}
+	if !slices.Equal(windows, []string{"db"}) {
+		t.Errorf("窗口 = %v，期望只留下失败的依赖窗口", windows)
+	}
+}
+
+func TestDependsOnScalarAndList(t *testing.T) {
+	cfg := writeConfig(t, `
+tasks:
+  db:
+    command: sleep 60
+  cache:
+    command: sleep 60
+  api:
+    command: sleep 60
+    dependsOn: db
+  web:
+    command: sleep 60
+    dependsOn: [db, cache]
+`)
+
+	tests := []struct {
+		task string
+		want []string
+	}{
+		{task: "api", want: []string{"db"}},
+		{task: "web", want: []string{"db", "cache"}},
+		{task: "db", want: nil},
+	}
+
+	for _, test := range tests {
+		task, ok := cfg.GetTask(test.task)
+		if !ok {
+			t.Fatalf("task %s not found", test.task)
+		}
+		if !slices.Equal([]string(task.DependsOn), test.want) {
+			t.Errorf("task %s dependsOn = %v, want %v", test.task, task.DependsOn, test.want)
+		}
+	}
+}
+
+func TestDependsOnInvalidConfig(t *testing.T) {
+	tests := map[string]struct {
+		content string
+		wantErr string
+	}{
+		"missing": {
+			content: `
+tasks:
+  api:
+    command: sleep 60
+    dependsOn: db
+`,
+			wantErr: "不存在",
+		},
+		"self": {
+			content: `
+tasks:
+  api:
+    command: sleep 60
+    dependsOn: api
+`,
+			wantErr: "自身",
+		},
+		"cycle": {
+			content: `
+tasks:
+  a:
+    command: sleep 60
+    dependsOn: b
+  b:
+    command: sleep 60
+    dependsOn: a
+`,
+			wantErr: "环",
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "tasks.yaml")
+			if err := os.WriteFile(path, []byte(test.content), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			_, err := LoadConfig(path)
+			if err == nil {
+				t.Fatal("期望配置校验失败，实际通过")
+			}
+			if !strings.Contains(err.Error(), test.wantErr) {
+				t.Errorf("错误信息 %q 不含 %q", err.Error(), test.wantErr)
+			}
+		})
+	}
+}
+
+// 依赖层层分组：无依赖同层，被依赖的层必须先启动
+func TestResolveDependencyLevels(t *testing.T) {
+	cfg := writeConfig(t, `
+tasks:
+  net:
+    command: sleep 60
+  db:
+    command: sleep 60
+    dependsOn: net
+  api:
+    command: sleep 60
+    dependsOn: db
+  web:
+    command: sleep 60
+    dependsOn: db
+  cache:
+    command: sleep 60
+`)
+
+	names := func(levels [][]Task) [][]string {
+		out := make([][]string, len(levels))
+		for i, level := range levels {
+			for _, task := range level {
+				out[i] = append(out[i], task.Name)
+			}
+		}
+		return out
+	}
+
+	tests := []struct {
+		selected []string
+		want     [][]string
+	}{
+		{selected: []string{"api"}, want: [][]string{{"net"}, {"db"}, {"api"}}},
+		{selected: []string{"web", "cache"}, want: [][]string{{"net", "cache"}, {"db"}, {"web"}}},
+		{selected: []string{"cache"}, want: [][]string{{"cache"}}},
+	}
+
+	for _, test := range tests {
+		var selected []Task
+		for _, name := range test.selected {
+			task, ok := cfg.GetTask(name)
+			if !ok {
+				t.Fatalf("task %s not found", name)
+			}
+			selected = append(selected, task)
+		}
+
+		levels, err := resolveDependencyLevels(cfg, selected)
+		if err != nil {
+			t.Fatalf("解析依赖层级: %v", err)
+		}
+		if got := names(levels); !reflect.DeepEqual(got, test.want) {
+			t.Errorf("选中 %v 的层级 = %v, want %v", test.selected, got, test.want)
+		}
+	}
+}
+
+// 被依赖的禁用任务不会因为别人依赖它而被拉起
+func TestDisabledDependencySkipped(t *testing.T) {
+	cfg := writeConfig(t, `
+tasks:
+  db:
+    command: sleep 60
+    disabled: true
+  api:
+    command: sleep 60
+    dependsOn: db
+`)
+
+	task, _ := cfg.GetTask("api")
+	levels, err := resolveDependencyLevels(cfg, []Task{task})
+	if err != nil {
+		t.Fatalf("解析依赖层级: %v", err)
+	}
+	if len(levels) != 1 || len(levels[0]) != 1 || levels[0][0].Name != "api" {
+		t.Errorf("依赖层级 = %v，期望仅包含 api", levels)
+	}
+}
+
+func TestDependsOnNullDuplicatesAndInvalidType(t *testing.T) {
+	cfg := writeConfig(t, `
+tasks:
+  db:
+    command: sleep 60
+  cache:
+    command: sleep 60
+  empty:
+    command: sleep 60
+    dependsOn:
+  tilde:
+    command: sleep 60
+    dependsOn: ~
+  dedup:
+    command: sleep 60
+    dependsOn: [db, cache, db]
+`)
+
+	for _, name := range []string{"empty", "tilde"} {
+		task, ok := cfg.GetTask(name)
+		if !ok {
+			t.Fatalf("task %s not found", name)
+		}
+		if len(task.DependsOn) != 0 {
+			t.Errorf("%s dependsOn = %v, want empty", name, task.DependsOn)
+		}
+	}
+
+	dedup, _ := cfg.GetTask("dedup")
+	if !slices.Equal([]string(dedup.DependsOn), []string{"db", "cache"}) {
+		t.Errorf("dedup dependsOn = %v, want [db cache]", dedup.DependsOn)
+	}
+
+	for _, invalid := range []string{
+		"tasks:\n  a:\n    command: sleep 60\n    dependsOn: {x: y}\n",
+		"tasks:\n  a:\n    command: sleep 60\n    dependsOn: [[x]]\n",
+	} {
+		path := filepath.Join(t.TempDir(), "tasks.yaml")
+		if err := os.WriteFile(path, []byte(invalid), 0o644); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		if _, err := LoadConfig(path); err == nil {
+			t.Errorf("非法 dependsOn 应报错: %s", invalid)
+		}
+	}
+}
+
+func TestDependsOnCycleIncludesPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks.yaml")
+	content := `
+tasks:
+  a:
+    command: sleep 60
+    dependsOn: b
+  b:
+    command: sleep 60
+    dependsOn: c
+  c:
+    command: sleep 60
+    dependsOn: a
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	_, err := LoadConfig(path)
+	if err == nil {
+		t.Fatal("期望环检测报错")
+	}
+	if !strings.Contains(err.Error(), "a -> b -> c -> a") {
+		t.Errorf("错误信息 %q 未包含完整环路径", err.Error())
+	}
+}
+
+func TestDependedTasksIgnoresDisabled(t *testing.T) {
+	cfg := writeConfig(t, `
+tasks:
+  oneshot:
+    command: echo ok
+  legacy:
+    command: sleep 60
+    disabled: true
+    dependsOn: oneshot
+`)
+
+	depended := cfg.dependedTasks()
+	if depended["oneshot"] {
+		t.Errorf("禁用任务的依赖不应将 oneshot 标记为被依赖")
+	}
+}
+
+func TestRunLevelsDiamondAndFailurePropagation(t *testing.T) {
+	cfg := writeConfig(t, `
+tasks:
+  a:
+    command: sleep 60
+  b:
+    command: sleep 60
+    dependsOn: a
+  c:
+    command: sleep 60
+    dependsOn: a
+  d:
+    command: sleep 60
+    dependsOn: [b, c]
+  e:
+    command: sleep 60
+`)
+
+	levels, err := resolveDependencyLevels(cfg, cfg.Tasks)
+	if err != nil {
+		t.Fatalf("resolveDependencyLevels: %v", err)
+	}
+
+	var executed []string
+	err = runLevels(levels, 10, func(task Task) taskOutcome {
+		executed = append(executed, task.Name)
+		if task.Name == "b" {
+			return taskOutcome{msg: "b failed\n", ok: false}
+		}
+		return taskOutcome{msg: task.Name + " ok\n", ok: true}
+	})
+
+	if err == nil {
+		t.Fatal("期望返回失败汇总错误")
+	}
+	if !strings.Contains(err.Error(), "1 个任务未能启动: b") {
+		t.Errorf("错误信息 = %q，期望仅包含失败的任务 b（不含被跳过的 d）", err.Error())
+	}
+	if slices.Contains(executed, "d") {
+		t.Errorf("下游 d 在上游 b 失败后仍被执行: %v", executed)
+	}
+}
+
+// start 单个任务时先启动它声明的依赖，窗口按依赖顺序创建
+func TestStartDependenciesFirst(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux 未安装")
+	}
+	setupTestTmuxSession(t)
+
+	cfg := writeConfig(t, `
+tasks:
+  net:
+    command: sleep 60
+  app:
+    command: sleep 60
+    dependsOn: net
+`)
+
+	if err := handleStart(cfg, []string{"app"}); err != nil {
+		t.Fatalf("启动任务: %v", err)
+	}
+
+	windows, err := (&Runner{}).ListWindows()
+	if err != nil {
+		t.Fatalf("查询窗口: %v", err)
+	}
+	if !slices.Equal(windows, []string{"net", "app"}) {
+		t.Errorf("窗口 = %v，期望依赖先于 app 创建", windows)
+	}
+}
+
+// restart 只重启被点名的任务，已在运行的依赖复用不动
+func TestRestartKeepsRunningDependency(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux 未安装")
+	}
+	setupTestTmuxSession(t)
+
+	cfg := writeConfig(t, `
+tasks:
+  net:
+    command: sleep 60
+  app:
+    command: sleep 60
+    dependsOn: net
+`)
+
+	if err := handleStart(cfg, []string{"app"}); err != nil {
+		t.Fatalf("启动任务: %v", err)
+	}
+
+	netTask, _ := cfg.GetTask("net")
+	netRunner := NewRunnerForTask(cfg, netTask)
+	netPid := findChildPid(waitTaskRunning(t, netRunner, "net").PID, "sleep")
+
+	appTask, _ := cfg.GetTask("app")
+	appRunner := NewRunnerForTask(cfg, appTask)
+	appPid := findChildPid(waitTaskRunning(t, appRunner, "app").PID, "sleep")
+
+	if err := handleRestart(cfg, []string{"app"}); err != nil {
+		t.Fatalf("重启任务: %v", err)
+	}
+
+	if pid := findChildPid(waitTaskRunning(t, netRunner, "net").PID, "sleep"); pid != netPid {
+		t.Errorf("依赖 net 被无谓重启：%d -> %d", netPid, pid)
+	}
+	if pid := findChildPid(waitTaskRunning(t, appRunner, "app").PID, "sleep"); pid == appPid {
+		t.Errorf("app 未被重启，进程仍是 %d", appPid)
+	}
+}
+
+// restart 时依赖没在运行就先按顺序拉起
+func TestRestartStartsMissingDependency(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux 未安装")
+	}
+	setupTestTmuxSession(t)
+
+	cfg := writeConfig(t, `
+tasks:
+  net:
+    command: sleep 60
+  app:
+    command: sleep 60
+    dependsOn: net
+`)
+
+	if err := handleRestart(cfg, []string{"app"}); err != nil {
+		t.Fatalf("重启任务: %v", err)
+	}
+
+	windows, err := (&Runner{}).ListWindows()
+	if err != nil {
+		t.Fatalf("查询窗口: %v", err)
+	}
+	if !slices.Equal(windows, []string{"net", "app"}) {
+		t.Errorf("窗口 = %v，期望依赖先被拉起", windows)
 	}
 }
 

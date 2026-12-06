@@ -6,12 +6,19 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mattn/go-runewidth"
 )
 
 // STATUS_WIDTH 状态列的视觉宽度
 const STATUS_WIDTH = 10
+
+// 启动后确认进程存活的轮询间隔与超时上限（被依赖的任务才做确认）
+var (
+	startConfirmInterval = 120 * time.Millisecond
+	startConfirmTimeout  = 2500 * time.Millisecond
+)
 
 func main() {
 	if err := run(os.Args); err != nil {
@@ -78,7 +85,11 @@ func usage() error {
 	fmt.Println("               only restarts it when it is running")
 	fmt.Println("  ssh          run on remote host via SSH (host or 'local')")
 	fmt.Println("  jump         jump hosts for SSH (hk or [hk, hk2]; [] disables)")
+	fmt.Println("  dependsOn    tasks started before this one (name or [a, b])")
 	fmt.Println("  description  task description (alias: desc)")
+	fmt.Println()
+	fmt.Println("start/restart/autostart 先按依赖顺序启动（并补齐未运行的依赖），同层并发；")
+	fmt.Println("依赖启动失败时下游记 SKIP 且命令返回非 0")
 	fmt.Println()
 	fmt.Println("Config top-level fields:")
 	fmt.Println("  machine.ssh  default SSH host for all tasks")
@@ -121,6 +132,82 @@ func calcNameWidth(cfg *Config) int {
 // 按视觉宽度填充字符串
 func padVisual(s string, width int) string {
 	return runewidth.FillRight(s, width)
+}
+
+// printTaskHeader 打印任务表头
+func printTaskHeader(nameWidth int) {
+	fmt.Printf("\x1b[1m%s %s %s\x1b[0m\n", padVisual("名称", nameWidth), padVisual("状态", STATUS_WIDTH), "描述")
+}
+
+// taskRow 渲染一行任务结果：名称、状态、任务描述
+func taskRow(task Task, status, ansiColor string, nameWidth int) string {
+	return taskRowWithDesc(task, status, ansiColor, task.Description, nameWidth)
+}
+
+// taskRowWithDesc 渲染一行任务结果，描述可覆盖（用于说明失败、跳过的原因）
+func taskRowWithDesc(task Task, status, ansiColor, desc string, nameWidth int) string {
+	if desc == "" {
+		desc = "-"
+	}
+	return fmt.Sprintf("%s %s %s\n", padVisual(task.Name, nameWidth), colorPaddedStatus(status, ansiColor, STATUS_WIDTH), desc)
+}
+
+// taskOutcome 单个任务的执行结果；ok 为 false 时下游依赖它的任务会被跳过
+type taskOutcome struct {
+	msg string
+	ok  bool
+	// skip 表示因依赖未达成就没启动，不算任务本身失败
+	skip bool
+}
+
+// runConcurrently 并发执行同一层任务，结果按输入顺序返回
+func runConcurrently(tasks []Task, fn func(Task) taskOutcome) []taskOutcome {
+	results := make([]taskOutcome, len(tasks))
+	var wg sync.WaitGroup
+	for i, task := range tasks {
+		wg.Add(1)
+		go func(idx int, t Task) {
+			defer wg.Done()
+			results[idx] = fn(t)
+		}(i, task)
+	}
+	wg.Wait()
+	return results
+}
+
+// confirmAlive 确认进程真的跑起来了：命令下发成功但立刻退出（端口被占、bind 失败等）也算启动失败
+func confirmAlive(runner *Runner, task Task) bool {
+	if task.Command == "" {
+		return true
+	}
+
+	deadline := time.Now().Add(startConfirmTimeout)
+	for {
+		if status, err := runner.GetTaskStatus(task.Name); err == nil && status.Running {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(startConfirmInterval)
+	}
+}
+
+// skipRow 渲染因依赖未启动而被跳过的行
+func skipRow(task Task, deps []string, nameWidth int) taskOutcome {
+	desc := fmt.Sprintf("依赖 %s 未启动", strings.Join(deps, ", "))
+	if task.Description != "" {
+		desc = task.Description + " · " + desc
+	}
+	return taskOutcome{msg: taskRowWithDesc(task, "SKIP", "\x1b[90m", desc, nameWidth), skip: true}
+}
+
+// failedTasksError 汇总启动失败的任务，供命令返回非 0 退出码
+func failedTasksError(names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d 个任务未能启动: %s", len(names), strings.Join(names, ", "))
 }
 
 // 将状态文本按视觉宽度对齐后包裹 ANSI 颜色
@@ -290,7 +377,8 @@ func handleStart(cfg *Config, args []string) error {
 		return err
 	}
 	if len(matchedTasks) == 0 {
-		return startAllTasks(cfg)
+		fmt.Println("没有可启动的任务")
+		return nil
 	}
 	return startTasks(cfg, matchedTasks)
 }
@@ -398,73 +486,94 @@ func handleLogs(cfg *Config, args []string) error {
 }
 
 func startTasks(cfg *Config, tasks []Task) error {
-	minNameWidth := calcNameWidth(cfg)
-	headerName := padVisual("名称", minNameWidth)
-	headerStatus := padVisual("状态", STATUS_WIDTH)
-	fmt.Printf("\x1b[1m%s %s %s\x1b[0m\n", headerName, headerStatus, "描述")
-
-	var wg sync.WaitGroup
-	results := make([]string, len(tasks))
-
-	for i, task := range tasks {
-		wg.Add(1)
-		go func(idx int, t Task) {
-			defer wg.Done()
-			results[idx] = startOneTaskMsg(cfg, t.Name, minNameWidth)
-		}(i, task)
+	levels, err := resolveDependencyLevels(cfg, tasks)
+	if err != nil {
+		return err
 	}
-	wg.Wait()
 
-	for _, res := range results {
-		if res != "" {
-			fmt.Print(res)
+	nameWidth := calcNameWidth(cfg)
+	depended := cfg.dependedTasks()
+	printTaskHeader(nameWidth)
+
+	return runLevels(levels, nameWidth, func(task Task) taskOutcome {
+		return startOneTask(cfg, task, depended, nameWidth)
+	})
+}
+
+// runLevels 按依赖层级执行：层内并发、层间串行；依赖未达成的任务跳过并阻断其下游
+func runLevels(levels [][]Task, nameWidth int, run func(Task) taskOutcome) error {
+	blocked := make(map[string]bool)
+	var failed []string
+
+	for _, level := range levels {
+		outcomes := runConcurrently(level, func(task Task) taskOutcome {
+			if deps := blockedDeps(task, blocked); len(deps) > 0 {
+				return skipRow(task, deps, nameWidth)
+			}
+			return run(task)
+		})
+
+		for i, outcome := range outcomes {
+			fmt.Print(outcome.msg)
+			if outcome.ok {
+				continue
+			}
+			blocked[level[i].Name] = true
+			if !outcome.skip {
+				failed = append(failed, level[i].Name)
+			}
 		}
 	}
+
 	fmt.Println()
-	return nil
+	return failedTasksError(failed)
 }
 
 func startAllTasks(cfg *Config) error {
-	return startTasks(cfg, cfg.Tasks)
+	var enabled []Task
+	for _, task := range cfg.Tasks {
+		if !task.Disabled {
+			enabled = append(enabled, task)
+		}
+	}
+	return startTasks(cfg, enabled)
 }
 
-func startOneTaskMsg(cfg *Config, name string, minNameWidth int) string {
-	task, ok := cfg.GetTask(name)
-	if !ok {
-		return fmt.Sprintf("任务 %s 不存在\n", name)
-	}
-
+// startOneTask 启动任务；被依赖的任务需确认进程存活，否则连带下游一起算失败
+func startOneTask(cfg *Config, task Task, depended map[string]bool, nameWidth int) taskOutcome {
 	runner := NewRunnerForTask(cfg, task)
-	displayName := name
-	if minNameWidth > 0 {
-		displayName = padVisual(name, minNameWidth)
+	confirm := depended[task.Name]
+
+	status, err := runner.GetTaskStatus(task.Name)
+	if err != nil {
+		WriteLog("Task %s status check failed: %v", task.Name, err)
+		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "状态查询失败", nameWidth)}
 	}
 
-	if runner.HasWindow(name) {
-		status, err := runner.GetTaskStatus(name)
-		if err == nil && status.Running {
-			return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("RUNNING", "\x1b[32m", STATUS_WIDTH), "正在运行")
+	if status.Exists {
+		if status.Running {
+			return taskOutcome{ok: true, msg: taskRowWithDesc(task, "RUNNING", "\x1b[32m", "正在运行", nameWidth)}
 		}
 		if err := runner.RestartTask(task); err != nil {
-			if strings.Contains(err.Error(), "already exists") {
-				if err := runner.StopTask(name); err != nil {
-					WriteLog("Task %s failed to stop: %v", name, err)
-					return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("FAILED", "\x1b[31m", STATUS_WIDTH), "停止失败")
-				}
-				if err := runner.StartTask(task); err != nil {
-					WriteLog("Task %s failed to start after stop: %v", name, err)
-					return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("FAILED", "\x1b[31m", STATUS_WIDTH), "启动失败")
-				}
-			}
+			WriteLog("Task %s failed to restart: %v", task.Name, err)
+			return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "启动失败", nameWidth)}
 		}
-		return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("RESTARTED", "\x1b[33m", STATUS_WIDTH), "已重启")
+		if confirm && !confirmAlive(runner, task) {
+			WriteLog("Task %s exited right after restart", task.Name)
+			return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "重启后进程未存活", nameWidth)}
+		}
+		return taskOutcome{ok: true, msg: taskRowWithDesc(task, "RESTARTED", "\x1b[33m", "已重启", nameWidth)}
 	}
 
 	if err := runner.StartTask(task); err != nil {
-		WriteLog("Task %s failed to start: %v", name, err)
-		return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("FAILED", "\x1b[31m", STATUS_WIDTH), "启动失败")
+		WriteLog("Task %s failed to start: %v", task.Name, err)
+		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "启动失败", nameWidth)}
 	}
-	return fmt.Sprintf("%s %s %s\n", displayName, colorPaddedStatus("STARTED", "\x1b[32m", STATUS_WIDTH), "已启动")
+	if confirm && !confirmAlive(runner, task) {
+		WriteLog("Task %s exited right after start", task.Name)
+		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "进程未存活（命令已下发后退出）", nameWidth)}
+	}
+	return taskOutcome{ok: true, msg: taskRowWithDesc(task, "STARTED", "\x1b[32m", "已启动", nameWidth)}
 }
 
 func stopTasks(cfg *Config, tasks []Task) error {
@@ -502,38 +611,66 @@ func stopOneTask(cfg *Config, name string) error {
 }
 
 func restartTasks(cfg *Config, tasks []Task) error {
-	minNameWidth := calcNameWidth(cfg)
-	headerName := padVisual("名称", minNameWidth)
-	headerStatus := padVisual("状态", STATUS_WIDTH)
-	fmt.Printf("\x1b[1m%s %s %s\x1b[0m\n", headerName, headerStatus, "描述")
-
-	var wg sync.WaitGroup
-	results := make([]string, len(tasks))
-
-	for i, task := range tasks {
-		wg.Add(1)
-		go func(idx int, t Task) {
-			defer wg.Done()
-			results[idx] = restartOneTask(cfg, t, minNameWidth)
-		}(i, task)
+	selected := make(map[string]bool, len(tasks))
+	for _, task := range tasks {
+		selected[task.Name] = true
 	}
-	wg.Wait()
 
-	for _, res := range results {
-		fmt.Print(res)
+	levels, err := resolveDependencyLevels(cfg, tasks)
+	if err != nil {
+		return err
 	}
-	fmt.Println()
-	return nil
+
+	nameWidth := calcNameWidth(cfg)
+	depended := cfg.dependedTasks()
+	printTaskHeader(nameWidth)
+
+	return runLevels(levels, nameWidth, func(task Task) taskOutcome {
+		if selected[task.Name] {
+			return restartOneTask(cfg, task, depended, nameWidth)
+		}
+		// 只是作为依赖被带入：在运行就复用，没运行才启动
+		return ensureRunningTask(cfg, task, depended, nameWidth)
+	})
+}
+
+// ensureRunningTask 只保证任务在运行，避免仅为满足依赖而重启；若窗口已残留则清理重启
+func ensureRunningTask(cfg *Config, task Task, depended map[string]bool, nameWidth int) taskOutcome {
+	runner := NewRunnerForTask(cfg, task)
+	status, err := runner.GetTaskStatus(task.Name)
+	if err != nil {
+		WriteLog("Check dependency %s status failed: %v", task.Name, err)
+		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "依赖状态查询失败", nameWidth)}
+	}
+	if status.Exists {
+		if status.Running {
+			return taskOutcome{ok: true, msg: taskRow(task, "RUNNING", "\x1b[32m", nameWidth)}
+		}
+		if err := runner.RestartTask(task); err != nil {
+			WriteLog("Restart dead dependency %s failed: %v", task.Name, err)
+			return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "依赖启动失败", nameWidth)}
+		}
+		if depended[task.Name] && !confirmAlive(runner, task) {
+			WriteLog("Dependency %s exited right after restart", task.Name)
+			return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "依赖进程未存活", nameWidth)}
+		}
+		return taskOutcome{ok: true, msg: taskRow(task, "STARTED", "\x1b[32m", nameWidth)}
+	}
+	if err := runner.StartTask(task); err != nil {
+		WriteLog("Start dependency %s failed: %v", task.Name, err)
+		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "依赖启动失败", nameWidth)}
+	}
+	if depended[task.Name] && !confirmAlive(runner, task) {
+		WriteLog("Dependency %s exited right after start", task.Name)
+		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "依赖进程未存活", nameWidth)}
+	}
+	return taskOutcome{ok: true, msg: taskRow(task, "STARTED", "\x1b[32m", nameWidth)}
 }
 
 // restartOneTask 重启单个任务；disabled 任务仅在正在运行时重启，未运行则忽略（不把它拉起来）
-func restartOneTask(cfg *Config, task Task, nameWidth int) string {
-	desc := task.Description
-	if desc == "" {
-		desc = "-"
-	}
+func restartOneTask(cfg *Config, task Task, depended map[string]bool, nameWidth int) taskOutcome {
 	row := func(status, color string) string {
-		return fmt.Sprintf("%s %s %s\n", padVisual(task.Name, nameWidth), colorPaddedStatus(status, color, STATUS_WIDTH), desc)
+		return taskRow(task, status, color, nameWidth)
 	}
 
 	runner := NewRunnerForTask(cfg, task)
@@ -543,17 +680,21 @@ func restartOneTask(cfg *Config, task Task, nameWidth int) string {
 		case err != nil:
 			// 状态查不到时不擅自拉起禁用任务
 			WriteLog("Restart skipped for disabled task %s: %v", task.Name, err)
-			return row("UNKNOWN", "\x1b[33m")
+			return taskOutcome{msg: row("UNKNOWN", "\x1b[33m")}
 		case !status.Running:
-			return row("SKIP", "\x1b[90m")
+			return taskOutcome{ok: true, msg: row("SKIP", "\x1b[90m")}
 		}
 	}
 
 	if err := runner.RestartTask(task); err != nil {
 		WriteLog("Restart failed for %s: %v", task.Name, err)
-		return row("FAILED", "\x1b[31m")
+		return taskOutcome{msg: row("FAILED", "\x1b[31m")}
 	}
-	return row("OK", "\x1b[32m")
+	if depended[task.Name] && !confirmAlive(runner, task) {
+		WriteLog("Task %s exited right after restart", task.Name)
+		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "重启后进程未存活", nameWidth)}
+	}
+	return taskOutcome{ok: true, msg: row("OK", "\x1b[32m")}
 }
 
 func restartAllTasks(cfg *Config) error {
@@ -591,6 +732,9 @@ func statusOneTask(cfg *Config, name string) error {
 	}
 	if task.Cwd != "" {
 		fmt.Printf("工作目录: %s\n", task.Cwd)
+	}
+	if len(task.DependsOn) > 0 {
+		fmt.Printf("依赖: %s\n", strings.Join(task.DependsOn, ", "))
 	}
 
 	running := "已停止"

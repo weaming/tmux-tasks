@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,9 +26,29 @@ func GetSessionName() string {
 type TaskStatus struct {
 	Name     string
 	Running  bool
+	Exists   bool
 	WindowID int
 	PID      int
 	Command  string
+}
+
+var errWindowNotExist = errors.New("window does not exist")
+
+var (
+	destMu    sync.Mutex
+	destLocks = make(map[string]*sync.Mutex)
+)
+
+func lockDest(dest string) func() {
+	destMu.Lock()
+	mu, ok := destLocks[dest]
+	if !ok {
+		mu = &sync.Mutex{}
+		destLocks[dest] = mu
+	}
+	destMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 var shellCommands = map[string]struct{}{
@@ -119,7 +141,7 @@ func (r *Runner) runScript(script string) (string, error) {
 }
 
 func (r *Runner) HasWindow(taskName string) bool {
-	script := fmt.Sprintf("tmux list-windows -t %s -F '#{window_name}' 2>/dev/null | grep -q '^%s$'", SessionName, taskName)
+	script := fmt.Sprintf("tmux list-windows -t %s -F '#{window_name}' 2>/dev/null | grep -Fxq %s", SessionName, shellQuote(taskName))
 	_, err := r.runScript(script)
 	return err == nil
 }
@@ -180,6 +202,10 @@ func (r *Runner) taskCommand(task Task) string {
 }
 
 func (r *Runner) StartTask(task Task) error {
+	// 同一目标串行建窗口，避免同层并发时抢着执行 tmux new-session 或初始化服务
+	unlock := lockDest(r.Dest())
+	defer unlock()
+
 	sendKeys := ""
 	if cmd := r.taskCommand(task); cmd != "" {
 		sendKeys = fmt.Sprintf("tmux send-keys -t %s %s Enter\n", windowRef(task.Name), shellQuote(cmd))
@@ -190,13 +216,13 @@ if ! tmux has-session -t %[1]s 2>/dev/null; then
   tmux new-session -d -s %[1]s -n %[2]s && created=1
 fi
 if [ "$created" != 1 ]; then
-  if tmux list-windows -t %[1]s -F '#{window_name}' 2>/dev/null | grep -q '^%[2]s$'; then
+  if tmux list-windows -t %[1]s -F '#{window_name}' 2>/dev/null | grep -Fxq %[4]s; then
     echo 'window_exists'
     exit 1
   fi
   tmux new-window -t %[1]s -n %[2]s || exit 1
 fi
-%[3]s`, SessionName, task.Name, sendKeys)
+%[3]s`, SessionName, task.Name, sendKeys, shellQuote(task.Name))
 
 	output, err := r.runScript(script)
 	if err != nil {
@@ -211,7 +237,7 @@ fi
 // StopTask 结束窗口，并补发 SIGTERM/SIGKILL 清掉窗口内的残留进程
 // kill-window 只会让 pane 内的进程收到 SIGHUP，把 SIGHUP 当"重载配置"的程序会变成孤儿继续占用端口
 func (r *Runner) StopTask(taskName string) error {
-	script := fmt.Sprintf(`if ! tmux list-windows -t %[1]s -F '#{window_name}' 2>/dev/null | grep -q '^%[2]s$'; then
+	script := fmt.Sprintf(`if ! tmux list-windows -t %[1]s -F '#{window_name}' 2>/dev/null | grep -Fxq %[4]s; then
   echo 'window_not_exist'
   exit 1
 fi
@@ -252,12 +278,12 @@ if [ -n "$pids" ]; then
   done
   if [ -n "$alive" ]; then kill -KILL $alive 2>/dev/null; fi
 fi
-`, SessionName, taskName, windowRef(taskName))
+`, SessionName, taskName, windowRef(taskName), shellQuote(taskName))
 
 	output, err := r.runScript(script)
 	if err != nil {
 		if strings.Contains(output, "window_not_exist") {
-			return fmt.Errorf("window %s does not exist", taskName)
+			return fmt.Errorf("%w: %s", errWindowNotExist, taskName)
 		}
 		return err
 	}
@@ -265,7 +291,9 @@ fi
 }
 
 func (r *Runner) RestartTask(task Task) error {
-	r.StopTask(task.Name)
+	if err := r.StopTask(task.Name); err != nil && !errors.Is(err, errWindowNotExist) {
+		return err
+	}
 	return r.StartTask(task)
 }
 
@@ -289,6 +317,7 @@ func (r *Runner) GetAllTaskStatus() (map[string]*TaskStatus, error) {
 			status := &TaskStatus{
 				Name:    name,
 				Command: command,
+				Exists:  true,
 				Running: parts[4] != "1" && command != "" && !isShellCommand(command),
 			}
 			fmt.Sscanf(parts[0], "%d", &status.WindowID)
