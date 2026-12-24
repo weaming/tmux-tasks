@@ -48,7 +48,7 @@ tmux-tasks restart          # 重启所有任务
 tmux-tasks logs <name>      # 查看日志
 ```
 
-`start`、`restart`、`autostart` 会先清理同一 tmux session 中不在当前配置里的窗口。多个 profile 共用 session 时，清理范围也会跨 profile；可用 `TMUX_SESSION_NAME` 为各 profile 分配独立 session。
+`start`、`restart` 会先清理同一 tmux session 中不在当前配置里的窗口。多个 profile 共用 session 时，清理范围也会跨 profile；可用 `TMUX_SESSION_NAME` 为各 profile 分配独立 session。
 
 SSH 连接复用完全交给 `~/.ssh/config`（`ControlMaster` / `ControlPath`），因此能直接复用你交互 shell 里已有的 ControlMaster。
 
@@ -65,14 +65,13 @@ SSH 连接复用完全交给 `~/.ssh/config`（`ControlMaster` / `ControlPath`�
 | env         | 环境变量                                                 |
 | ssh         | 目标主机，`local` 表示本机；未设置时用 `machine.ssh`     |
 | jump        | 中转机，`hk` 或 `[hk, hk2]`，生成 `ssh -J`；`[]` 表示直连 |
-| autoStart   | `autostart` 命令是否启动该任务                           |
 | disabled    | 排除在全部/通配符操作之外；`restart` 时仅在运行中才重启   |
 | dependsOn   | 依赖的任务，`name` 或 `[a, b]`；启动顺序见下             |
 | description | 描述（可简写为 `desc`）                                  |
 
 ## 依赖
 
-`start`、`restart`、`autostart` 都按依赖顺序推进：
+`start`、`restart` 都按依赖顺序推进：
 
 - 被选中的任务会连带启动它的传递依赖；依赖已在运行则直接复用，不重启。
 - 依赖分层：同一层互不依赖的任务并发启动，层与层之间严格先后。例如 `net → db → api` 会分三轮。

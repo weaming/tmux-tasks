@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -547,9 +548,12 @@ tasks:
 		t.Fatalf("resolveDependencyLevels: %v", err)
 	}
 
+	var mu sync.Mutex
 	var executed []string
 	err = runLevels(levels, 10, func(task Task) taskOutcome {
+		mu.Lock()
 		executed = append(executed, task.Name)
+		mu.Unlock()
 		if task.Name == "b" {
 			return taskOutcome{msg: "b failed\n", ok: false}
 		}
@@ -742,12 +746,12 @@ func containsPair(args []string, key, value string) bool {
 	return false
 }
 
-func TestStopMissingTasksBeforeStartRestartAutoStart(t *testing.T) {
+func TestStopMissingTasksBeforeStartRestart(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux 未安装")
 	}
 
-	for _, command := range []string{"start", "restart", "autostart"} {
+	for _, command := range []string{"start", "restart"} {
 		t.Run(command, func(t *testing.T) {
 			setupTestTmuxSession(t)
 
@@ -755,7 +759,6 @@ func TestStopMissingTasksBeforeStartRestartAutoStart(t *testing.T) {
 tasks:
   keep:
     command: sleep 60
-    autoStart: true
 `)
 			if output, err := exec.Command("tmux", "new-session", "-d", "-s", SessionName, "-n", "keep").CombinedOutput(); err != nil {
 				t.Fatalf("创建测试 session: %v: %s", err, output)
@@ -770,8 +773,6 @@ tasks:
 				err = handleStart(cfg, []string{"keep"})
 			case "restart":
 				err = handleRestart(cfg, []string{"keep"})
-			case "autostart":
-				err = handleAutoStart(cfg)
 			}
 			if err != nil {
 				t.Fatalf("%s 失败: %v", command, err)
@@ -788,7 +789,7 @@ tasks:
 	}
 }
 
-func TestAutoStartStopsWindowsWhenConfigHasNoTasks(t *testing.T) {
+func TestStartStopsWindowsWhenConfigHasNoTasks(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux 未安装")
 	}
@@ -798,8 +799,8 @@ func TestAutoStartStopsWindowsWhenConfigHasNoTasks(t *testing.T) {
 	if output, err := exec.Command("tmux", "new-session", "-d", "-s", SessionName, "-n", "orphan").CombinedOutput(); err != nil {
 		t.Fatalf("创建遗留窗口: %v: %s", err, output)
 	}
-	if err := handleAutoStart(writeConfig(t, "tasks: {}\n")); err != nil {
-		t.Fatalf("autostart 失败: %v", err)
+	if err := handleStart(writeConfig(t, "tasks: {}\n"), nil); err != nil {
+		t.Fatalf("start 失败: %v", err)
 	}
 	windows, err := (&Runner{}).ListWindows()
 	if err != nil {

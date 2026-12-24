@@ -75,7 +75,6 @@ type Task struct {
 	Command     string            `yaml:"command"`
 	Cwd         string            `yaml:"cwd"`
 	Env         map[string]string `yaml:"env"`
-	AutoStart   bool              `yaml:"autoStart"`
 	Description string            `yaml:"description"`
 	SSH         *string           `yaml:"ssh"`
 	Jump        JumpHosts         `yaml:"jump"`

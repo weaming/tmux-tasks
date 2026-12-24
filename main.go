@@ -53,8 +53,6 @@ func run(args []string) error {
 		return handleStatus(cfg, args[2:])
 	case "logs":
 		return handleLogs(cfg, args[2:])
-	case "autostart":
-		return handleAutoStart(cfg)
 	default:
 		return usage()
 	}
@@ -74,13 +72,11 @@ func usage() error {
 	fmt.Println("  restart [names...]  restart tasks (all if no args, supports wildcards)")
 	fmt.Println("  status [names...]   show task status detail")
 	fmt.Println("  logs [-f] [names..] view task logs (-f to follow)")
-	fmt.Println("  autostart           start all tasks marked with autoStart: true")
 	fmt.Println()
 	fmt.Println("Config fields (per task):")
 	fmt.Println("  command      shell command to run")
 	fmt.Println("  cwd          working directory")
 	fmt.Println("  env          environment variables (map)")
-	fmt.Println("  autoStart    start on autostart command (bool)")
 	fmt.Println("  disabled     exclude from all/wildcard operations (bool); restart")
 	fmt.Println("               only restarts it when it is running")
 	fmt.Println("  ssh          run on remote host via SSH (host or 'local')")
@@ -88,7 +84,7 @@ func usage() error {
 	fmt.Println("  dependsOn    tasks started before this one (name or [a, b])")
 	fmt.Println("  description  task description (alias: desc)")
 	fmt.Println()
-	fmt.Println("start/restart/autostart 先按依赖顺序启动（并补齐未运行的依赖），同层并发；")
+	fmt.Println("start/restart 先按依赖顺序启动（并补齐未运行的依赖），同层并发；")
 	fmt.Println("依赖启动失败时下游记 SKIP 且命令返回非 0")
 	fmt.Println()
 	fmt.Println("Config top-level fields:")
@@ -97,24 +93,6 @@ func usage() error {
 	fmt.Println("  inheritPath  inherit host PATH into task env (default: false,")
 	fmt.Println("               auto-enabled inside Docker containers)")
 	return nil
-}
-
-func handleAutoStart(cfg *Config) error {
-	if err := stopMissingTasks(cfg); err != nil {
-		return err
-	}
-
-	var tasks []Task
-	for _, task := range cfg.Tasks {
-		if task.AutoStart && !task.Disabled {
-			tasks = append(tasks, task)
-		}
-	}
-	if len(tasks) == 0 {
-		fmt.Println("没有标记 autoStart: true 的任务")
-		return nil
-	}
-	return startTasks(cfg, tasks)
 }
 
 // 计算名称列的格式化宽度
