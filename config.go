@@ -80,6 +80,7 @@ type Task struct {
 	Jump        JumpHosts         `yaml:"jump"`
 	Disabled    bool              `yaml:"disabled"`
 	DependsOn   TaskNames         `yaml:"dependsOn"`
+	ReadyCheck  string            `yaml:"readyCheck"`
 }
 
 // UnmarshalYAML 接受 desc 作为 description 的简写

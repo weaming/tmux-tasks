@@ -811,6 +811,60 @@ func TestStartStopsWindowsWhenConfigHasNoTasks(t *testing.T) {
 	}
 }
 
+func TestReadyCheckWaitsAndBlocksDownstreamOnTimeout(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux 未安装")
+	}
+	setupTestTmuxSession(t)
+
+	oldTimeout, oldInterval := readyCheckTimeout, readyCheckInterval
+	readyCheckTimeout = 600 * time.Millisecond
+	readyCheckInterval = 100 * time.Millisecond
+	t.Cleanup(func() {
+		readyCheckTimeout = oldTimeout
+		readyCheckInterval = oldInterval
+	})
+
+	flagFile := filepath.Join(t.TempDir(), "ready.flag")
+	cfg := writeConfig(t, `
+tasks:
+  svc:
+    command: sleep 0.2 && touch `+flagFile+` && sleep 60
+    readyCheck: test -f `+flagFile+`
+  consumer:
+    command: sleep 60
+    dependsOn: svc
+`)
+	if err := handleStart(cfg, nil); err != nil {
+		t.Fatalf("期望 readyCheck 成功后启动下游，却失败: %v", err)
+	}
+	if _, err := os.Stat(flagFile); err != nil {
+		t.Fatalf("下游启动前 flagFile 应已存在: %v", err)
+	}
+
+	// readyCheck 始终失败时应阻断下游
+	setupTestTmuxSession(t)
+	cfgFail := writeConfig(t, `
+tasks:
+  svc:
+    command: sleep 60
+    readyCheck: "false"
+  consumer:
+    command: sleep 60
+    dependsOn: svc
+`)
+	if err := handleStart(cfgFail, nil); err == nil {
+		t.Fatal("readyCheck 超时应返回错误")
+	}
+	windows, err := (&Runner{}).ListWindows()
+	if err != nil {
+		t.Fatalf("查询窗口: %v", err)
+	}
+	if slices.Contains(windows, "consumer") {
+		t.Errorf("上游 readyCheck 未通过时不应启动下游 consumer: %v", windows)
+	}
+}
+
 // 按父进程查找指定命令名的子进程 pid
 func findChildPid(parentPid int, comm string) int {
 	output, err := exec.Command("ps", "-eo", "pid=,ppid=,comm=").Output()

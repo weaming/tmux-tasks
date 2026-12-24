@@ -67,6 +67,7 @@ SSH 连接复用完全交给 `~/.ssh/config`（`ControlMaster` / `ControlPath`�
 | jump        | 中转机，`hk` 或 `[hk, hk2]`，生成 `ssh -J`；`[]` 表示直连 |
 | disabled    | 排除在全部/通配符操作之外；`restart` 时仅在运行中才重启   |
 | dependsOn   | 依赖的任务，`name` 或 `[a, b]`；启动顺序见下             |
+| readyCheck  | 可选就绪检测命令，返回 0 才放行下游（默认超时 10s）      |
 | description | 描述（可简写为 `desc`）                                  |
 
 ## 依赖

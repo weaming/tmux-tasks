@@ -298,7 +298,8 @@ func (r *Runner) RestartTask(task Task) error {
 }
 
 func (r *Runner) GetAllTaskStatus() (map[string]*TaskStatus, error) {
-	script := fmt.Sprintf("tmux list-panes -a -t %s -F '#{window_index}\t#{window_name}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}' 2>/dev/null || true", SessionName)
+	// 使用 ASCII 可打印分隔符 '|'，避免 C locale 下 tmux 将 '\t' 替换为 '_' 导致解析失败
+	script := fmt.Sprintf("tmux list-panes -a -t %s -F '#{window_index}|#{window_name}|#{pane_pid}|#{pane_current_command}|#{pane_dead}' 2>/dev/null || true", SessionName)
 	output, err := r.runScript(script)
 	if err != nil {
 		return nil, err
@@ -310,7 +311,7 @@ func (r *Runner) GetAllTaskStatus() (map[string]*TaskStatus, error) {
 		if line == "" {
 			continue
 		}
-		parts := strings.Split(line, "\t")
+		parts := strings.SplitN(line, "|", 5)
 		if len(parts) >= 5 {
 			name := parts[1]
 			command := parts[3]
@@ -337,6 +338,12 @@ func (r *Runner) GetTaskStatus(taskName string) (*TaskStatus, error) {
 		return st, nil
 	}
 	return &TaskStatus{Name: taskName, Running: false}, nil
+}
+
+// CheckReady 在目标主机执行就绪检测命令，返回 nil 表示就绪
+func (r *Runner) CheckReady(cmd string) error {
+	_, err := r.runScript(cmd)
+	return err
 }
 
 func (r *Runner) GetTaskLogs(taskName string, lines int) (string, error) {

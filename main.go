@@ -17,7 +17,9 @@ const STATUS_WIDTH = 10
 // 启动后确认进程存活的轮询间隔与超时上限（被依赖的任务才做确认）
 var (
 	startConfirmInterval = 120 * time.Millisecond
-	startConfirmTimeout  = 2500 * time.Millisecond
+	startConfirmTimeout  = 8 * time.Second
+	readyCheckInterval   = 250 * time.Millisecond
+	readyCheckTimeout    = 10 * time.Second
 )
 
 func main() {
@@ -82,6 +84,7 @@ func usage() error {
 	fmt.Println("  ssh          run on remote host via SSH (host or 'local')")
 	fmt.Println("  jump         jump hosts for SSH (hk or [hk, hk2]; [] disables)")
 	fmt.Println("  dependsOn    tasks started before this one (name or [a, b])")
+	fmt.Println("  readyCheck   shell command returning 0 when task is ready")
 	fmt.Println("  description  task description (alias: desc)")
 	fmt.Println()
 	fmt.Println("start/restart 先按依赖顺序启动（并补齐未运行的依赖），同层并发；")
@@ -154,21 +157,47 @@ func runConcurrently(tasks []Task, fn func(Task) taskOutcome) []taskOutcome {
 }
 
 // confirmAlive 确认进程真的跑起来了：命令下发成功但立刻退出（端口被占、bind 失败等）也算启动失败
+// 若配置了 readyCheck，则继续轮询直至就绪命令返回 0（或超时/进程提前退出）
 func confirmAlive(runner *Runner, task Task) bool {
 	if task.Command == "" {
 		return true
 	}
 
 	deadline := time.Now().Add(startConfirmTimeout)
+	alive := false
 	for {
 		if status, err := runner.GetTaskStatus(task.Name); err == nil && status.Running {
-			return true
+			alive = true
+			break
 		}
 		if !time.Now().Before(deadline) {
 			return false
 		}
 		time.Sleep(startConfirmInterval)
 	}
+
+	check := strings.TrimSpace(task.ReadyCheck)
+	if !alive || check == "" {
+		return alive
+	}
+
+	readyDeadline := time.Now().Add(readyCheckTimeout)
+	for {
+		if err := runner.CheckReady(check); err == nil {
+			return true
+		}
+		if status, err := runner.GetTaskStatus(task.Name); err == nil && !status.Running {
+			return false
+		}
+		if !time.Now().Before(readyDeadline) {
+			return false
+		}
+		time.Sleep(readyCheckInterval)
+	}
+}
+
+func needsConfirm(task Task, depended map[string]bool) bool {
+	return depended[task.Name] || strings.TrimSpace(task.ReadyCheck) != ""
 }
 
 // skipRow 渲染因依赖未启动而被跳过的行
@@ -520,7 +549,7 @@ func startAllTasks(cfg *Config) error {
 // startOneTask 启动任务；被依赖的任务需确认进程存活，否则连带下游一起算失败
 func startOneTask(cfg *Config, task Task, depended map[string]bool, nameWidth int) taskOutcome {
 	runner := NewRunnerForTask(cfg, task)
-	confirm := depended[task.Name]
+	confirm := needsConfirm(task, depended)
 
 	status, err := runner.GetTaskStatus(task.Name)
 	if err != nil {
@@ -628,7 +657,7 @@ func ensureRunningTask(cfg *Config, task Task, depended map[string]bool, nameWid
 			WriteLog("Restart dead dependency %s failed: %v", task.Name, err)
 			return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "依赖启动失败", nameWidth)}
 		}
-		if depended[task.Name] && !confirmAlive(runner, task) {
+		if needsConfirm(task, depended) && !confirmAlive(runner, task) {
 			WriteLog("Dependency %s exited right after restart", task.Name)
 			return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "依赖进程未存活", nameWidth)}
 		}
@@ -638,7 +667,7 @@ func ensureRunningTask(cfg *Config, task Task, depended map[string]bool, nameWid
 		WriteLog("Start dependency %s failed: %v", task.Name, err)
 		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "依赖启动失败", nameWidth)}
 	}
-	if depended[task.Name] && !confirmAlive(runner, task) {
+	if needsConfirm(task, depended) && !confirmAlive(runner, task) {
 		WriteLog("Dependency %s exited right after start", task.Name)
 		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "依赖进程未存活", nameWidth)}
 	}
@@ -668,7 +697,7 @@ func restartOneTask(cfg *Config, task Task, depended map[string]bool, nameWidth 
 		WriteLog("Restart failed for %s: %v", task.Name, err)
 		return taskOutcome{msg: row("FAILED", "\x1b[31m")}
 	}
-	if depended[task.Name] && !confirmAlive(runner, task) {
+	if needsConfirm(task, depended) && !confirmAlive(runner, task) {
 		WriteLog("Task %s exited right after restart", task.Name)
 		return taskOutcome{msg: taskRowWithDesc(task, "FAILED", "\x1b[31m", "重启后进程未存活", nameWidth)}
 	}
